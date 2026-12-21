@@ -4,7 +4,9 @@
 Input: a bug-triggering .smt2 file (as produced by dedup.py --
 named 'incorrect-...smt2' for a soundness bug or 'crash-...smt2' for a
 crash)
-Output: the same file, minimized in place by creduce
+Output: the same file, minimized in place by creduce (default) or ddSMT
+(--reducer ddsmt). Per-trigger sizes, solver calls and time are appended
+to reduce_stats.json in the out dir.
 
 The interestingness test creduce drives is generated from this script and
 reuses dedup.py's exact confirm_crash()/confirm_soundness() -- the same
@@ -15,11 +17,13 @@ refutational one (or vice versa) partway through.
 """
 
 import argparse
+import json
 import shutil
 import stat
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 
 import dedup
@@ -35,10 +39,16 @@ from pathlib import Path
 sys.path.insert(0, {dedup_dir!r})
 import dedup
 
-SMTFILE = Path({smtfile!r})
+# creduce runs this with no arguments on a file in its working dir; ddSMT
+# passes the candidate file as the only argument.
+SMTFILE = Path(sys.argv[1]) if len(sys.argv) > 1 else Path({smtfile!r})
 TARGET_CMD = {target_cmd!r}
 ORACLE_CMD = {oracle_cmd!r}
 TARGET_MSG = {target_msg!r}
+
+# One byte per call, so reduce.py can count solver calls for either reducer.
+with open({calls_file!r}, "a") as f:
+    f.write("x")
 
 if {is_soundness!r}:
     msg = dedup.confirm_soundness(SMTFILE, SMTFILE.read_text(errors="ignore"), TARGET_CMD, ORACLE_CMD)
@@ -49,8 +59,9 @@ sys.exit(0 if msg == TARGET_MSG else 1)
 """
 
 
-def build_interestingness_test(smtfile_name, target_cmd, oracle_cmd, is_soundness, target_msg):
+def build_interestingness_test(smtfile_name, target_cmd, oracle_cmd, is_soundness, target_msg, calls_file):
     return INTERESTINGNESS_TEST.format(
+        calls_file=str(calls_file),
         dedup_dir=str(Path(__file__).resolve().parent),
         smtfile=smtfile_name,
         target_cmd=target_cmd,
@@ -60,7 +71,7 @@ def build_interestingness_test(smtfile_name, target_cmd, oracle_cmd, is_soundnes
     )
 
 
-def reduce(smt2_path, target_cmd, oracle_cmd, out_dir, creduce_bin, jobs):
+def reduce(smt2_path, target_cmd, oracle_cmd, out_dir, creduce_bin, jobs, reducer="creduce", ddsmt_bin="ddsmt"):
     kind = dedup.classify(smt2_path)
     if kind is None:
         print(
@@ -75,8 +86,9 @@ def reduce(smt2_path, target_cmd, oracle_cmd, out_dir, creduce_bin, jobs):
         print("error: --oracle-cmd is required to reduce a soundness bug", flush=True)
         exit(ERR_USAGE)
 
-    if shutil.which(creduce_bin) is None:
-        print(f'error: creduce not found (looked for "{creduce_bin}" on PATH)', flush=True)
+    reducer_bin = ddsmt_bin if reducer == "ddsmt" else creduce_bin
+    if shutil.which(reducer_bin) is None:
+        print(f'error: {reducer} not found (looked for "{reducer_bin}" on PATH)', flush=True)
         exit(ERR_USAGE)
 
     dedup.check_solver_installed(target_cmd)
@@ -105,25 +117,53 @@ def reduce(smt2_path, target_cmd, oracle_cmd, out_dir, creduce_bin, jobs):
     shutil.copy2(smt2_path, out_dir / (smt2_path.name + ".orig"))
 
     test_script = out_dir / "interestingness_test.py"
+    calls_file = (out_dir / (smt2_path.name + ".calls")).resolve()
+    calls_file.write_text("")
     test_script.write_text(
-        build_interestingness_test(work_file.name, target_cmd, oracle_cmd, is_soundness, target_msg)
+        build_interestingness_test(work_file.name, target_cmd, oracle_cmd, is_soundness, target_msg, calls_file)
     )
     test_script.chmod(test_script.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
 
-    cmd = [creduce_bin]
-    if jobs:
-        cmd += ["--n", str(jobs)]
-    cmd += [str(test_script.resolve()), work_file.name]
+    if reducer == "ddsmt":
+        # ddSMT's default hybrid strategy, judged on test's exit code 
+        # ddSMT never edits its input; it writes smallest file found so far to a separate output.
+        ddsmt_out = out_dir / (smt2_path.name + ".ddsmt")
+        cmd = [ddsmt_bin, "--strings", "--strategy", "hybrid", "--ignore-output"]
+        if jobs:
+            cmd += ["-j", str(jobs)]
+        cmd += [str(work_file.resolve()), str(ddsmt_out.resolve()), str(test_script.resolve())]
+    else:
+        cmd = [creduce_bin]
+        if jobs:
+            cmd += ["--n", str(jobs)]
+        cmd += [str(test_script.resolve()), work_file.name]
 
+    start = time.time()
     result = subprocess.run(cmd, cwd=out_dir)
+    seconds = round(time.time() - start, 1)
     if result.returncode != 0:
-        print(f"error: creduce exited with code {result.returncode}", flush=True)
+        print(f"error: {reducer} exited with code {result.returncode}", flush=True)
         exit(result.returncode)
+    if reducer == "ddsmt" and ddsmt_out.exists() and ddsmt_out.stat().st_size < work_file.stat().st_size:
+        shutil.move(ddsmt_out, work_file)
 
     before = (out_dir / (smt2_path.name + ".orig")).stat().st_size
     after = work_file.stat().st_size
     print(f"reduced {smt2_path.name}: {before} -> {after} bytes, written to {work_file}", flush=True)
+    record_stats(out_dir, {
+        "trigger": smt2_path.name, "kind": kind, "reducer": reducer,
+        "bytes_before": before, "bytes_after": after,
+        "solver_calls": len(calls_file.read_text()), "seconds": seconds,
+    })
     return work_file
+
+
+def record_stats(out_dir, entry):
+    """Append one trigger's numbers to out_dir/reduce_stats.json (a JSON list)."""
+    stats_file = Path(out_dir) / "reduce_stats.json"
+    stats = json.loads(stats_file.read_text()) if stats_file.exists() else []
+    stats.append(entry)
+    stats_file.write_text(json.dumps(stats, indent=2) + "\n")
 
 
 def parse_args(argv):
@@ -148,7 +188,9 @@ def parse_args(argv):
         help="directory creduce works in and writes the minimized file to (default: %(default)s)",
     )
     parser.add_argument("--creduce-bin", default="creduce", help="creduce executable (default: %(default)s)")
-    parser.add_argument("--jobs", "-j", type=int, default=None, help="parallel creduce jobs (creduce --n)")
+    parser.add_argument("--jobs", "-j", type=int, default=None, help="parallel reducer jobs (creduce --n, ddsmt -j)")
+    parser.add_argument("--reducer", choices=["creduce", "ddsmt"], default="creduce", help="reducer to use (default: %(default)s)")
+    parser.add_argument("--ddsmt-bin", default="ddsmt", help="ddsmt executable (default: %(default)s)")
     return parser.parse_args(argv)
 
 
@@ -161,4 +203,6 @@ if __name__ == "__main__":
         args.out_dir,
         args.creduce_bin,
         args.jobs,
+        args.reducer,
+        args.ddsmt_bin,
     )

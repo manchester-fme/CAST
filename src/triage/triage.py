@@ -56,13 +56,13 @@ def stage1_dedup(archive_path, target_cmd, oracle_cmd, dedup_out):
         return confirmed
 
 
-def stage2_reduce(confirmed, target_cmd, oracle_cmd, reduced_out, creduce_bin, jobs):
+def stage2_reduce(confirmed, target_cmd, oracle_cmd, reduced_out, creduce_bin, jobs, reducer="creduce", ddsmt_bin="ddsmt"):
     reduced = []
     for path in confirmed:
         print(f"[2/4] reduce: {path.name}", flush=True)
         oracle_for_kind = oracle_cmd if dedup.classify(path) == "soundness" else None
         try:
-            work_file = reduce.reduce(path, target_cmd, oracle_for_kind, reduced_out, creduce_bin, jobs)
+            work_file = reduce.reduce(path, target_cmd, oracle_for_kind, reduced_out, creduce_bin, jobs, reducer, ddsmt_bin)
         except SystemExit as e:
             print(f"  skipped {path.name}: reduce.py exited with code {e.code}", flush=True)
             continue
@@ -91,7 +91,8 @@ def stage4_report(final_triggers, target_cmd, oracle_cmd, post, repo, commit_has
             print(f"  skipped {path.name}: report.py exited with code {e.code}", flush=True)
 
 
-def triage(archive_path, target_cmd, oracle_cmd, out_dir, post, creduce_bin, jobs, repo=None, commit_hash=None):
+def triage(archive_path, target_cmd, oracle_cmd, out_dir, post, creduce_bin, jobs, repo=None, commit_hash=None,
+           reducer="creduce", ddsmt_bin="ddsmt"):
     dedup.check_solver_installed(target_cmd)
     dedup.check_solver_installed(oracle_cmd)
 
@@ -104,7 +105,7 @@ def triage(archive_path, target_cmd, oracle_cmd, out_dir, post, creduce_bin, job
         print("no confirmed bugs -- nothing to reduce or report", flush=True)
         return
 
-    reduced = stage2_reduce(confirmed, target_cmd, oracle_cmd, reduced_out, creduce_bin, jobs)
+    reduced = stage2_reduce(confirmed, target_cmd, oracle_cmd, reduced_out, creduce_bin, jobs, reducer, ddsmt_bin)
     if not reduced:
         print("no triggers survived reduction -- nothing to report", flush=True)
         return
@@ -144,7 +145,9 @@ def parse_args(argv):
         help="actually file issues with `gh issue create` (default: dry run, print only)",
     )
     parser.add_argument("--creduce-bin", default="creduce", help="creduce executable (default: %(default)s)")
-    parser.add_argument("--jobs", "-j", type=int, default=None, help="parallel creduce jobs (creduce --n)")
+    parser.add_argument("--jobs", "-j", type=int, default=None, help="parallel reducer jobs (creduce --n, ddsmt -j)")
+    parser.add_argument("--reducer", choices=["creduce", "ddsmt"], default="creduce", help="reducer to use (default: %(default)s)")
+    parser.add_argument("--ddsmt-bin", default="ddsmt", help="ddsmt executable (default: %(default)s)")
     parser.add_argument(
         "--repo",
         help="file issues on this repo (owner/name) instead of the current directory's git remote",
@@ -161,5 +164,5 @@ if __name__ == "__main__":
     args = parse_args(sys.argv[1:])
     triage(
         args.archive_path, args.target_cmd, args.oracle_cmd, args.out_dir, args.post,
-        args.creduce_bin, args.jobs, args.repo, args.commit_hash,
+        args.creduce_bin, args.jobs, args.repo, args.commit_hash, args.reducer, args.ddsmt_bin,
     )
