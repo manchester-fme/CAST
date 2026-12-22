@@ -1,0 +1,272 @@
+diff -ru -x __pycache__ -x tests ddsmt/mutators_bv.py ddsmt/mutators_bv.py
+--- ddsmt/mutators_bv.py	2026-11-30 18:37:10.961739195 +0000
++++ ddsmt/mutators_bv.py	2026-11-30 18:37:05.900214500 +0000
+@@ -9,6 +9,7 @@
+ # This file is part of ddSMT under the MIT license. See LICENSE for more
+ # information at https://github.com/ddsmt/ddSMT/blob/master/LICENSE.
+ 
++import os
+ from . import nodes
+ from .nodes import Node
+ from .smtlib import *
+@@ -488,6 +489,139 @@
+         return 'merge nested zero_extend/sign_extend'
+ 
+ 
++
++# ---------------------------------------------------------------------------
++# LPR patch "bv": rewrites found by an LLM on Boolector wrong-answer bugs.
++
++
++def _lpr_bv():
++    return 'bv' in os.environ.get('LPR_PATCHES', 'strings,sorts,bv').split(',')
++
++
++def _bv(value, width):
++    return Node('_', f'bv{value % (1 << width)}', str(width))
++
++
++def _const_value(node):
++    if is_bv_const(node):
++        return get_bv_constant_value(node)[0]
++    return node.data if node.is_leaf() else None
++
++
++class BVEvalConstants:
++    """LPR patch "bv": evaluate a bit-vector operation whose arguments are all
++    constants, e.g. ``(concat (_ bv1 4) (_ bv0 1))`` -> ``(_ bv2 5)``."""
++
++    OPS = ['concat', 'bvnot', 'bvneg', 'bvand', 'bvor', 'bvxor', 'bvadd',
++           'bvsub', 'bvmul', 'bvcomp', 'bvshl', 'bvlshr']
++
++    def filter(self, node):
++        return (_lpr_bv() and node.has_ident() and len(node) > 1
++                and node.get_ident() in self.OPS
++                and all(is_bv_const(c) for c in node[1:]))
++
++    def mutations(self, node):
++        op = node.get_ident()
++        vals = [get_bv_constant_value(c) for c in node[1:]]
++        xs = [v for v, _ in vals]
++        w = vals[0][1]
++        if op == 'concat':
++            v, tw = 0, 0
++            for x, wx in vals:
++                v, tw = (v << wx) | x, tw + wx
++            return [Simplification({node.id: _bv(v, tw)}, [])]
++        if op == 'bvcomp':
++            return [Simplification({node.id: _bv(int(xs[0] == xs[1]), 1)}, [])]
++        if op == 'bvnot':
++            v = ~xs[0]
++        elif op == 'bvneg':
++            v = -xs[0]
++        elif op == 'bvand':
++            v = xs[0]
++            for x in xs[1:]:
++                v &= x
++        elif op == 'bvor':
++            v = xs[0]
++            for x in xs[1:]:
++                v |= x
++        elif op == 'bvxor':
++            v = xs[0]
++            for x in xs[1:]:
++                v ^= x
++        elif op == 'bvadd':
++            v = sum(xs)
++        elif op == 'bvsub':
++            v = xs[0] - xs[1]
++        elif op == 'bvmul':
++            v = 1
++            for x in xs:
++                v *= x
++        elif op == 'bvshl':
++            v = xs[0] << xs[1] if xs[1] < w else 0
++        else:
++            v = xs[0] >> xs[1]
++        return [Simplification({node.id: _bv(v, w)}, [])]
++
++    def __str__(self):
++        return 'evaluate bit-vector constants'
++
++
++class ArrayReadOverWrite:
++    """LPR patch "bv": read-over-write. ``(select (store a i v) j)`` is ``v`` if
++    ``i`` and ``j`` are the same term, and ``(select a j)`` if they are
++    different constants."""
++
++    def filter(self, node):
++        return (_lpr_bv() and node.has_ident() and node.get_ident() == 'select'
++                and len(node) == 3 and not node[1].is_leaf()
++                and node[1].has_ident() and node[1].get_ident() == 'store'
++                and len(node[1]) == 4)
++
++    def mutations(self, node):
++        store, j = node[1], node[2]
++        i = store[2]
++        if i == j:
++            return [Simplification({node.id: store[3]}, [])]
++        if is_const(i) and is_const(j) and _const_value(i) != _const_value(j):
++            return [Simplification({node.id: Node('select', store[1], j)}, [])]
++        return []
++
++    def __str__(self):
++        return 'array read over write'
++
++
++class BVIdentities:
++    """LPR patch "bv": identities with one constant argument.
++    ``(bvadd (_ bv1 w) (bvnot x))`` -> ``(bvneg x)``;
++    ``(bvand ones x)``, ``(bvor zero x)``, ``(bvxor zero x)``, ``(bvadd zero x)`` -> ``x``;
++    for a 1-bit ``x``: ``(bvcomp (_ bv0 1) x)`` -> ``(bvnot x)``, ``(bvcomp (_ bv1 1) x)`` -> ``x``."""
++
++    def filter(self, node):
++        return (_lpr_bv() and node.has_ident() and len(node) == 3
++                and node.get_ident() in ('bvadd', 'bvand', 'bvor', 'bvxor', 'bvcomp'))
++
++    def mutations(self, node):
++        op, res = node.get_ident(), []
++        for k, other in ((1, node[2]), (2, node[1])):
++            if not is_bv_const(node[k]):
++                continue
++            val, width = get_bv_constant_value(node[k])
++            # get_bv_width() does not know select, so read the width off the sort
++            sort = get_sort(other)
++            if sort is None or not is_bv_sort(sort) or int(sort[2].data) != width:
++                continue
++            if op == 'bvadd' and val == 1 and is_bv_not(other):
++                res.append(Node('bvneg', other[1]))
++            if (op == 'bvand' and val == (1 << width) - 1) or (op in ('bvor', 'bvxor', 'bvadd') and val == 0):
++                res.append(other)
++            if op == 'bvcomp' and width == 1:
++                res.append(Node('bvnot', other) if val == 0 else other)
++        return [Simplification({node.id: r}, []) for r in res]
++
++    def __str__(self):
++        return 'bit-vector identities'
++
++
+ def get_mutators():
+     """Return mapping from mutator class names to the name of their config
+     options."""
+@@ -507,6 +641,9 @@
+         'BVZeroExtendPredicate': 'bv-zeroextend-pred',
+         'BVReduceBW': 'bv-reduce-bitwidth',
+         'BvMergeExtend': 'bv-merge-extend',
++        'BVEvalConstants': 'bv-eval-constants',
++        'ArrayReadOverWrite': 'array-read-over-write',
++        'BVIdentities': 'bv-identities',
+     }
+ 
+ 
+diff -ru -x __pycache__ -x tests ddsmt/mutators_core.py ddsmt/mutators_core.py
+--- ddsmt/mutators_core.py	2026-11-30 18:37:10.961739195 +0000
++++ ddsmt/mutators_core.py	2026-11-29 22:05:35.482906600 +0000
+@@ -9,6 +9,7 @@
+ # This file is part of ddSMT under the MIT license. See LICENSE for more
+ # information at https://github.com/ddsmt/ddSMT/blob/master/LICENSE.
+ 
++import os
+ from .nodes import Node, count_nodes
+ from .smtlib import *
+ from . import options
+@@ -132,7 +133,11 @@
+     def mutations(self, node):
+         sort = get_sort(node)
+         for n in node[1:]:
+-            if get_sort(n) == sort:
++            child_sort = get_sort(n)
++            # LPR patch "sorts": also try the child when ddSMT cannot infer one of the two sorts
++            # (if the result is ill-typed, the bug test rejects it).
++            unknown = sort is None or child_sort is None
++            if child_sort == sort or (unknown and 'sorts' in os.environ.get('LPR_PATCHES', 'strings,sorts,bv').split(',')):
+                 yield Simplification({node.id: n}, [])
+ 
+     def __str__(self):
+diff -ru -x __pycache__ -x tests ddsmt/mutators_strings.py ddsmt/mutators_strings.py
+--- ddsmt/mutators_strings.py	2026-11-30 18:37:10.962739195 +0000
++++ ddsmt/mutators_strings.py	2026-11-29 22:05:35.604842900 +0000
+@@ -9,6 +9,7 @@
+ # This file is part of ddSMT under the MIT license. See LICENSE for more
+ # information at https://github.com/ddsmt/ddSMT/blob/master/LICENSE.
+ 
++import os
+ from . import nodes
+ from .smtlib import *
+ from .mutator_utils import Simplification
+@@ -59,6 +60,29 @@
+         return 'simplify string constant'
+ 
+ 
++class StringEvalConversion:
++    """LPR patch "strings": evaluate a string conversion applied to a constant,
++    e.g. ``(str.from_int 0)`` -> ``"0"`` or ``(str.len "ab")`` -> ``2``."""
++
++    def filter(self, node):
++        return ('strings' in os.environ.get('LPR_PATCHES', 'strings,sorts,bv').split(',') and node.has_ident()
++                and node.get_ident() in ('str.from_int', 'int.to.str', 'str.to_int', 'str.to.int', 'str.len')
++                and len(node) == 2 and node[1].is_leaf())
++
++    def mutations(self, node):
++        op, arg = node.get_ident(), node[1].data
++        if op in ('str.from_int', 'int.to.str') and arg.isdigit():
++            return [Simplification({node.id: Node(f'"{arg}"')}, [])]
++        if op in ('str.to_int', 'str.to.int') and is_string_const(node[1]) and arg[1:-1].isdigit():
++            return [Simplification({node.id: Node(arg[1:-1])}, [])]
++        if op == 'str.len' and is_string_const(node[1]) and '\\' not in arg and '""' not in arg[1:-1]:
++            return [Simplification({node.id: Node(str(len(arg) - 2))}, [])]
++        return []
++
++    def __str__(self):
++        return 'evaluate string conversion of a constant'
++
++
+ class StringReplaceAll:
+     """Replace ``str.replace_all`` by ``str.replace``."""
+ 
+@@ -113,6 +137,7 @@
+     return {
+         'SeqNthUnit': 'seq-nth-unit',
+         'StringContainsToConcat': 'str-contains-to-concat',
++        'StringEvalConversion': 'str-eval-conversion',
+         'StringIndexOfNotFound': 'str-index-not-found',
+         'StringReplaceAll': 'str-replace-all',
+         'StringSimplifyConstant': 'str-constants',
+diff -ru -x __pycache__ -x tests ddsmt/smtlib.py ddsmt/smtlib.py
+--- ddsmt/smtlib.py	2026-11-30 18:37:10.964739194 +0000
++++ ddsmt/smtlib.py	2026-11-29 22:05:35.831998900 +0000
+@@ -13,6 +13,7 @@
+ import re
+ import string
+ 
++import os
+ from . import nodes
+ from .nodes import Node
+ 
+@@ -386,6 +387,9 @@
+         ]
+     if sort in __datatypes_constants:
+         return __datatypes_constants[sort]
++    # LPR patch "strings": the empty string as a default String constant.
++    if sort == 'String' and 'strings' in os.environ.get('LPR_PATCHES', 'strings,sorts,bv').split(','):
++        return [Node('""')]
+     return []
+ 
+ 
+@@ -523,6 +527,16 @@
+         if ident in __datatypes_constructors:
+             return __datatypes_constructors[ident]
+ 
++    # LPR patch "sorts": ddSMT 2.0.6 cannot infer the sort of an application of a
++    # user-declared function, e.g. (f x y) after (declare-fun f (A B) Bool), nor of a
++    # datatype tester ((_ is C) x). Without a sort, typed mutators skip the term.
++    if 'sorts' in os.environ.get('LPR_PATCHES', 'strings,sorts,bv').split(','):
++        if not node.is_leaf() and len(node) > 1 and not node[0].is_leaf() \
++           and len(node[0]) == 3 and node[0][0] == '_' and node[0][1] == 'is':
++            return Node('Bool')
++        if node.has_ident() and len(node) > 1 and node.get_ident() in __sort_lookup:
++            return __sort_lookup[node.get_ident()]
++
+     # indexed operators
+     if is_indexed_operator_app(node, 'divisible'):
+         return Node('Bool')

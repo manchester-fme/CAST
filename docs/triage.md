@@ -6,7 +6,10 @@ minimized, deduplicated GitHub issues. Lives in `src/triage/`.
 
 ### Components
 - `dedup.py` -- confirms each trigger still reproduces and deduplicates.
-- `reduce.py` -- minimizes a confirmed trigger with `creduce`.
+- `reduce.py` -- minimizes a confirmed trigger with `creduce` (default) or
+  ddSMT (`--reducer ddsmt`).
+- `install_ddsmt.sh` -- installs ddSMT 2.0.6 and applies `ddsmt-lpr.patch`
+  (extra string, sort-inference and bit-vector/array rules from the LPR work).
 - `report.py` -- drafts (or files) a GitHub issue for a confirmed trigger.
 - `triage.py` -- runs all four pipeline stages against an archive in one go.
 
