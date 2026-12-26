@@ -65,6 +65,11 @@ on:
         type: string
         required: false
         default: ""
+      reducer:
+        description: "Test-case reducer for the reduce stage: 'creduce' or 'ddsmt' (ddSMT 2.0.6 with src/triage/ddsmt-lpr.patch)"
+        type: string
+        required: false
+        default: "creduce"
   workflow_dispatch:
     inputs:
       solver:
@@ -104,6 +109,11 @@ on:
         description: "File issues on this repo (owner/name) instead of the current repo; empty defaults to manchester-fme/CAST"
         type: string
         default: ""
+      reducer:
+        description: "Test-case reducer for the reduce stage (ddsmt = ddSMT 2.0.6 with src/triage/ddsmt-lpr.patch)"
+        type: choice
+        options: [creduce, ddsmt]
+        default: creduce
 
 permissions:
   contents: read
@@ -128,6 +138,12 @@ jobs:
 
       - name: Install creduce
         run: sudo apt-get update && sudo apt-get install -y creduce
+
+      # Only when asked for: pip-installs ddSMT 2.0.6 and applies the patch
+      # file committed next to reduce.py, so nothing is fetched at reduce time.
+      - name: Install patched ddSMT
+        if: inputs.reducer == 'ddsmt'
+        run: bash src/triage/install_ddsmt.sh
 
       # Shallow clone -- only needs to reach manifest.json, not a buildable
       # source tree (mirrors commit-fuzzer.yml's "Clone oracle solver repo
@@ -359,6 +375,7 @@ jobs:
             --out-dir triage_out \
             --repo "${{ inputs.repo || github.repository }}" \
             --commit-hash "${{ steps.resolve.outputs.commit_hash }}" \
+            --reducer "${{ inputs.reducer || 'creduce' }}" \
             ${{ inputs.post && '--post' || '' }}
 
       - name: Upload dedup_out/reduced_out for inspection
